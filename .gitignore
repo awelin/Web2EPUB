@@ -53,3 +53,7 @@ Thumbs.db
 # Temporary files
 *.tmp
 .temp/
+
+# Data files
+data/
+uv.lock
