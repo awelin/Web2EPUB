@@ -528,12 +528,11 @@ class Converter:
             current = heading.next_sibling
             
             while current:
-                # Stop if we hit another heading at the same level or higher in hierarchy
-                # Continue past sub-headings (lower in hierarchy) to include subsection content
+                # Stop if we hit another heading at the same level (next chapter)
+                # Continue past sub-headings to include subsections in chapter content
                 if hasattr(current, 'name') and current.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
                     current_level = heading_levels.get(current.name, 6)
-                    # Stop at same level or higher (lower number = higher in hierarchy)
-                    if current_level <= level:
+                    if current_level == level:
                         break
                 
                 # Include meaningful content
