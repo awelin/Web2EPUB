@@ -53,11 +53,13 @@ class ExtractedChapter:
     | title | str | Chapter title |
     | content | str | HTML content of the chapter |
     | order | int | Chapter order in the book |
+    | level | int | Heading level (1 for h1, 2 for h2, etc.) |
     """
     id: str
     title: str
     content: str
     order: int
+    level: int = 1
 
 
 @dataclass
@@ -431,8 +433,8 @@ class Converter:
         """
         Extract chapters from HTML document.
         
-        Attempts to find chapter-like structures (article, section, h1-h6)
-        and creates chapter objects from them.
+        Creates a hierarchical table of contents based on heading levels (h1 > h2 > h3).
+        Each chapter contains content between its heading and the next heading at the same or higher level.
         
         | Parameter | Type | Required | Default | Description |
         |-----------|------|----------|---------|-------------|
@@ -442,7 +444,7 @@ class Converter:
         |-------------|-------------|
         | List[ExtractedChapter] | List of extracted chapters |
         
-        **Code location:** Lines 370-600
+        **Code location:** Lines 430-550
         """
         chapters: List[ExtractedChapter] = []
         
@@ -466,11 +468,19 @@ class Converter:
         if not content:
             content = soup
         
-        # Find all headings (h1, h2, h3)
-        all_headings = content.find_all(['h1', 'h2', 'h3'])
+        # Find all headings with their hierarchy level
+        heading_levels = {'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'h5': 5, 'h6': 6}
+        
+        # Collect all headings in order
+        all_headings = []
+        for tag in content.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
+            level = heading_levels.get(tag.name, 6)
+            text = tag.get_text(strip=True)
+            if text:  # Only include non-empty headings
+                all_headings.append({'element': tag, 'level': level, 'text': text})
         
         if not all_headings:
-            # No headings - use entire content
+            # No headings - use entire content as single chapter
             title_tag = soup.find("title")
             chapter_title = title_tag.get_text(strip=True) if title_tag else "Content"
             body = soup.find("body") or soup
@@ -479,50 +489,59 @@ class Converter:
                 title=chapter_title,
                 content=str(body),
                 order=0,
+                level=1,
             ))
             return chapters
         
-        # Process each heading
-        for heading in all_headings:
-            chapter_title = heading.get_text(strip=True)
-            chapter_content_parts = []
+        # Process headings into chapters with proper content boundaries
+        for i, heading_info in enumerate(all_headings):
+            heading = heading_info['element']
+            level = heading_info['level']
+            title = heading_info['text']
             
-            # First, try to get sibling content (direct content after heading)
-            sibling = heading.next_sibling
-            while sibling:
-                if hasattr(sibling, 'name') and sibling.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
+            # Find the next heading at the same or higher level (lower level number)
+            # We want content between current heading and next heading at same/lower level
+            next_heading = None
+            next_level = level
+            for j in range(i + 1, len(all_headings)):
+                if all_headings[j]['level'] <= level:
+                    next_heading = all_headings[j]['element']
+                    next_level = all_headings[j]['level']
                     break
+            
+            # Extract content between this heading and the next heading at same/higher level
+            content_parts = []
+            current = heading.next_sibling
+            
+            while current:
+                # Stop if we hit a heading
+                if hasattr(current, 'name') and current.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
+                    current_level = heading_levels.get(current.name, 6)
+                    # Stop if we've hit a heading at our level or higher (lower number)
+                    if current_level <= level:
+                        break
                 
-                if hasattr(sibling, 'get_text'):
-                    text = sibling.get_text(strip=True)
+                # Include meaningful content
+                if hasattr(current, 'get_text'):
+                    text = current.get_text(strip=True)
+                    # Skip very short content (likely whitespace or noise)
                     if text and len(text) > 20:
-                        chapter_content_parts.append(str(sibling))
+                        content_parts.append(str(current))
                 
-                sibling = getattr(sibling, 'next_sibling', None)
+                current = getattr(current, 'next_sibling', None)
             
-            # If no sibling content, try to get content from nested elements
-            if not chapter_content_parts:
-                # Get all text content from the heading's parent section
-                # Look for content in child divs, sections, etc.
-                heading_parent = heading.parent
-                if heading_parent:
-                    # Get all meaningful children
-                    for child in heading_parent.children:
-                        if hasattr(child, 'get_text'):
-                            text = child.get_text(strip=True)
-                            # Skip if it's just the heading text or very short
-                            if text and len(text) > 50 and chapter_title not in text:
-                                chapter_content_parts.append(str(child))
-            
-            # Only create chapter if there's content
-            if chapter_content_parts:
-                chapter_html = '\n'.join(chapter_content_parts)
-                chapters.append(ExtractedChapter(
-                    id=str(uuid.uuid4()),
-                    title=chapter_title,
-                    content=chapter_html,
-                    order=len(chapters),
-                ))
+            # Only create chapter if there's substantial content
+            if content_parts:
+                chapter_html = '\n'.join(content_parts)
+                # Skip if content is mostly just the title repeated
+                if title not in chapter_html[:100] or len(chapter_html) > 200:
+                    chapters.append(ExtractedChapter(
+                        id=str(uuid.uuid4()),
+                        title=title,
+                        content=chapter_html,
+                        order=len(chapters),
+                        level=level,
+                    ))
         
         return chapters
 

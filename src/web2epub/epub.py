@@ -289,13 +289,8 @@ class EPUBBuilder:
         
         **Code location:** Lines 270-340
         """
-        # Build navigation items
-        nav_items = []
-        for i, chapter in enumerate(self.chapters):
-            nav_items.append(
-                f'      <li><a href="chapter{i+1}.xhtml">{self._escape_xml(chapter.title)}</a></li>'
-            )
-        
+        # Build hierarchical navigation items
+        nav_items, _ = self._build_nav_items(self.chapters, 0, 1)
         nav_xml = "\n".join(nav_items)
         
         toc_xhtml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -319,6 +314,44 @@ class EPUBBuilder:
         # Also create toc.ncx for EPUB 2.0 compatibility
         self._write_ncx(epub)
 
+    def _build_nav_items(self, chapters, start_idx, target_level):
+        """
+        Build hierarchical navigation items.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | chapters | list | Yes | - | List of chapters |
+        | start_idx | int | Yes | - | Starting index |
+        | target_level | int | Yes | - | Target heading level |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | tuple | (nav_items, next_index) |
+        """
+        nav_items = []
+        i = start_idx
+        
+        while i < len(chapters):
+            chapter = chapters[i]
+            level = getattr(chapter, 'level', 1)
+            
+            # If this chapter is at our target level, add it
+            if level == target_level:
+                nav_items.append(
+                    f'      <li><a href="chapter{i+1}.xhtml">{self._escape_xml(chapter.title)}</a></li>'
+                )
+                i += 1
+            # If chapter is at a deeper level, recurse
+            elif level > target_level:
+                sub_items, i = self._build_nav_items(chapters, i, target_level + 1)
+                if sub_items:
+                    nav_items.append(f'      <li>\n        <ol>\n' + '\n'.join(sub_items) + '\n      </ol>\n      </li>')
+            else:
+                # Level is less than target, we're done with this level
+                break
+        
+        return nav_items, i
+
     def _write_ncx(self, epub: zipfile.ZipFile) -> None:
         """
         Write toc.ncx for EPUB 2.0 compatibility.
@@ -333,16 +366,15 @@ class EPUBBuilder:
         
         **Code location:** Lines 320-370
         """
-        # Build NCX nav points
-        nav_points = []
-        for i, chapter in enumerate(self.chapters):
-            nav_points.append(
-                f'    <navPoint id="navPoint-{i+1}" playOrder="{i+1}">'
-                f'      <navLabel><text>{self._escape_xml(chapter.title)}</text></navLabel>'
-                f'      <content src="chapter{i+1}.xhtml"/>'
-                f'    </navPoint>'
-            )
+        # Calculate max depth for NCX
+        max_level = 1
+        for chapter in self.chapters:
+            level = getattr(chapter, 'level', 1)
+            if level > max_level:
+                max_level = level
         
+        # Build NCX nav points recursively
+        nav_points, _, _ = self._build_ncx_points(self.chapters, 0, 1, 1)
         nav_xml = "\n".join(nav_points)
         
         ncx_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -350,7 +382,7 @@ class EPUBBuilder:
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
   <head>
     <meta name="dtb:uid" content="{self._book_id}"/>
-    <meta name="dtb:depth" content="1"/>
+    <meta name="dtb:depth" content="{max_level}"/>
     <meta name="dtb:totalPageCount" content="0"/>
     <meta name="dtb:maxPageNumber" content="0"/>
   </head>
@@ -363,6 +395,48 @@ class EPUBBuilder:
 </ncx>"""
         
         epub.writestr("OEBPS/toc.ncx", ncx_xml)
+
+    def _build_ncx_points(self, chapters, start_idx, target_level, play_order):
+        """
+        Build hierarchical NCX nav points.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | chapters | list | Yes | - | List of chapters |
+        | start_idx | int | Yes | - | Starting index |
+        | target_level | int | Yes | - | Target heading level |
+        | play_order | int | Yes | - | Current play order |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | tuple | (nav_points, next_index, next_play_order) |
+        """
+        nav_points = []
+        i = start_idx
+        current_play_order = play_order
+        
+        while i < len(chapters):
+            chapter = chapters[i]
+            level = getattr(chapter, 'level', 1)
+            
+            if level == target_level:
+                nav_points.append(
+                    f'    <navPoint id="navPoint-{current_play_order}" playOrder="{current_play_order}">\n'
+                    f'      <navLabel><text>{self._escape_xml(chapter.title)}</text></navLabel>\n'
+                    f'      <content src="chapter{i+1}.xhtml"/>\n'
+                    f'    </navPoint>'
+                )
+                current_play_order += 1
+                i += 1
+            elif level > target_level:
+                sub_points, i, current_play_order = self._build_ncx_points(
+                    chapters, i, target_level + 1, current_play_order
+                )
+                nav_points.extend(sub_points)
+            else:
+                break
+        
+        return nav_points, i, current_play_order
 
     def _write_chapters(self, epub: zipfile.ZipFile) -> None:
         """
