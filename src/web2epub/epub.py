@@ -331,6 +331,7 @@ class EPUBBuilder:
         nav_items = []
         i = start_idx
         
+        # Collect all chapters at current target level and deeper
         while i < len(chapters):
             chapter = chapters[i]
             level = getattr(chapter, 'level', 1)
@@ -343,9 +344,29 @@ class EPUBBuilder:
                 i += 1
             # If chapter is at a deeper level, recurse
             elif level > target_level:
-                sub_items, i = self._build_nav_items(chapters, i, target_level + 1)
-                if sub_items:
-                    nav_items.append(f'      <li>\n        <ol>\n' + '\n'.join(sub_items) + '\n      </ol>\n      </li>')
+                # Check if all remaining chapters have the same level
+                # If so, we can flatten them without nesting
+                remaining_levels = [getattr(chapters[j], 'level', 1) for j in range(i, len(chapters))]
+                min_remaining = min(remaining_levels) if remaining_levels else target_level
+                max_remaining = max(remaining_levels) if remaining_levels else target_level
+                
+                if min_remaining == max_remaining and min_remaining > target_level:
+                    # All remaining at same level, higher than target - flatten by treating as target level
+                    while i < len(chapters):
+                        ch = chapters[i]
+                        lvl = getattr(ch, 'level', 1)
+                        if lvl == min_remaining:
+                            nav_items.append(
+                                f'      <li><a href="chapter{i+1}.xhtml">{self._escape_xml(ch.title)}</a></li>'
+                            )
+                            i += 1
+                        else:
+                            break
+                else:
+                    # Mixed levels or matching level - need nesting
+                    sub_items, i = self._build_nav_items(chapters, i, target_level + 1)
+                    if sub_items:
+                        nav_items.append(f'      <li>\n        <ol>\n' + '\n'.join(sub_items) + '\n      </ol>\n      </li>')
             else:
                 # Level is less than target, we're done with this level
                 break

@@ -471,11 +471,20 @@ class Converter:
         # Find all headings with their hierarchy level
         heading_levels = {'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'h5': 5, 'h6': 6}
         
-        # Collect all headings in order
+        # Get the page title to identify and skip it
+        page_title = None
+        title_tag = soup.find("title")
+        if title_tag:
+            page_title = title_tag.get_text(strip=True)
+        
+        # Collect all headings in order, skip page title heading
         all_headings = []
         for tag in content.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
             level = heading_levels.get(tag.name, 6)
             text = tag.get_text(strip=True)
+            # Skip if this is the page title (likely just the site name)
+            if text and page_title and text.startswith(page_title[:20]):
+                continue
             if text:  # Only include non-empty headings
                 all_headings.append({'element': tag, 'level': level, 'text': text})
         
@@ -493,38 +502,41 @@ class Converter:
             ))
             return chapters
         
-        # Process headings into chapters with proper content boundaries
+        # Find the minimum heading level (typically h2 in main content)
+        min_level = min(h['level'] for h in all_headings)
+        
+        # Process only top-level headings (the ones at minimum level)
+        # Skip sub-headings to avoid duplication
         for i, heading_info in enumerate(all_headings):
-            heading = heading_info['element']
             level = heading_info['level']
+            # Only process top-level headings (those at minimum level)
+            if level > min_level:
+                continue
+            
+            heading = heading_info['element']
             title = heading_info['text']
             
-            # Find the next heading at the same or higher level (lower level number)
-            # We want content between current heading and next heading at same/lower level
+            # Find the next heading at the same level
             next_heading = None
-            next_level = level
             for j in range(i + 1, len(all_headings)):
-                if all_headings[j]['level'] <= level:
+                if all_headings[j]['level'] == level:
                     next_heading = all_headings[j]['element']
-                    next_level = all_headings[j]['level']
                     break
             
-            # Extract content between this heading and the next heading at same/higher level
+            # Extract content between this heading and the next at same level
             content_parts = []
             current = heading.next_sibling
             
             while current:
-                # Stop if we hit a heading
+                # Stop if we hit another top-level heading
                 if hasattr(current, 'name') and current.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
                     current_level = heading_levels.get(current.name, 6)
-                    # Stop if we've hit a heading at our level or higher (lower number)
-                    if current_level <= level:
+                    if current_level == level:
                         break
                 
                 # Include meaningful content
                 if hasattr(current, 'get_text'):
                     text = current.get_text(strip=True)
-                    # Skip very short content (likely whitespace or noise)
                     if text and len(text) > 20:
                         content_parts.append(str(current))
                 
@@ -533,7 +545,6 @@ class Converter:
             # Only create chapter if there's substantial content
             if content_parts:
                 chapter_html = '\n'.join(content_parts)
-                # Skip if content is mostly just the title repeated
                 if title not in chapter_html[:100] or len(chapter_html) > 200:
                     chapters.append(ExtractedChapter(
                         id=str(uuid.uuid4()),
