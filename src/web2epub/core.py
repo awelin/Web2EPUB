@@ -545,7 +545,10 @@ class Converter:
             
             # Only create chapter if there's substantial content
             if content_parts:
+                # Convert span tags to p tags for cleaner paragraph structure
                 chapter_html = '\n'.join(content_parts)
+                chapter_html = chapter_html.replace('<span', '<p').replace('</span>', '</p>')
+                
                 if title not in chapter_html[:100] or len(chapter_html) > 200:
                     chapters.append(ExtractedChapter(
                         id=str(uuid.uuid4()),
