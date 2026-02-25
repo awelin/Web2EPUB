@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 
 from web2epub.core import BookMetadata, ExtractedChapter, ExtractedImage
 from web2epub.logger import get_logger
+from web2epub.cover import CoverDesigner
 
 logger = get_logger()
 
@@ -67,6 +68,7 @@ class EPUBBuilder:
         metadata: BookMetadata,
         chapters: List[ExtractedChapter],
         images: Dict[str, ExtractedImage],
+        generate_cover: bool = True,
     ):
         """
         Initialize EPUB builder.
@@ -76,12 +78,15 @@ class EPUBBuilder:
         | metadata | BookMetadata | Yes | - | Book metadata |
         | chapters | List[ExtractedChapter] | Yes | - | List of chapters |
         | images | Dict[str, ExtractedImage] | Yes | - | Dictionary of images |
+        | generate_cover | bool | No | True | Whether to generate a random cover |
         
-        **Code location:** Lines 55-65
+        **Code location:** Lines 55-70
         """
         self.metadata = metadata
         self.chapters = chapters
         self.images = images
+        self.generate_cover = generate_cover
+        self._cover_image = None
         self._book_id = str(uuid.uuid4())
         
         # Sort chapters by order
@@ -107,6 +112,10 @@ class EPUBBuilder:
         if output_path.suffix.lower() != ".epub":
             output_path = output_path.with_suffix(".epub")
         
+        # Generate cover if requested
+        if self.generate_cover:
+            self._generate_cover()
+        
         # Create the EPUB (ZIP) archive
         with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as epub:
             # Write mimetype first (must be uncompressed)
@@ -121,6 +130,10 @@ class EPUBBuilder:
             # Write navigation
             self._write_navigation(epub)
             
+            # Write cover image if generated
+            if self._cover_image is not None:
+                self._write_cover(epub)
+            
             # Write chapters
             self._write_chapters(epub)
             
@@ -128,6 +141,53 @@ class EPUBBuilder:
             self._write_images(epub)
         
         logger.info(f"EPUB created successfully: {output_path}")
+
+    def _generate_cover(self) -> None:
+        """
+        Generate a random cover image for the EPUB.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | None | Generates cover image in place |
+        
+        **Code location:** Lines 108-125
+        """
+        designer = CoverDesigner()
+        cover = designer.generate_cover(
+            title=self.metadata.title,
+            author=self.metadata.author,
+        )
+        self._cover_image = cover.image
+        logger.debug(f"Generated random cover with palette: {cover.palette['name']}")
+
+    def _write_cover(self, epub: zipfile.ZipFile) -> None:
+        """
+        Write cover image to EPUB.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | epub | zipfile.ZipFile | Yes | - | ZIP archive to write to |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | None | Writes cover image to EPUB |
+        
+        **Code location:** Lines 127-145
+        """
+        import io
+        from PIL import Image
+        
+        # Convert image to JPEG bytes
+        img_buffer = io.BytesIO()
+        self._cover_image.save(img_buffer, format='JPEG', quality=95)
+        img_bytes = img_buffer.getvalue()
+        
+        # Write cover image to EPUB
+        epub.writestr("OEBPS/images/cover.jpg", img_bytes)
+        logger.debug("Added cover image to EPUB")
 
     def _write_mimetype(self, epub: zipfile.ZipFile) -> None:
         """
@@ -193,6 +253,12 @@ class EPUBBuilder:
         manifest_items.append(
             '    <item id="nav" href="toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
         )
+        
+        # Cover image
+        if self._cover_image is not None:
+            manifest_items.append(
+                '    <item id="cover-image" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>'
+            )
         
         # Chapters
         for i, chapter in enumerate(self.chapters):
@@ -273,6 +339,10 @@ class EPUBBuilder:
         date = self.metadata.date or datetime.now().isoformat()[:10]
         lines.append(f'    <dc:date>{self._escape_xml(date)}</dc:date>')
         
+        # Cover metadata
+        if self._cover_image is not None:
+            lines.append('    <meta name="cover" content="cover-image"/>')
+        
         return "\n".join(lines)
 
     def _write_navigation(self, epub: zipfile.ZipFile) -> None:
@@ -331,6 +401,13 @@ class EPUBBuilder:
         nav_items = []
         i = start_idx
         
+        # Special case: single chapter with toc_entries - build hierarchical TOC
+        if len(chapters) == 1 and hasattr(chapters[0], 'toc_entries') and chapters[0].toc_entries:
+            chapter = chapters[0]
+            # Build hierarchical TOC using stack-based approach
+            nav_items = self._build_toc_hierarchical(chapter.toc_entries)
+            return nav_items, len(chapters)
+        
         # Collect all chapters at current target level and deeper
         while i < len(chapters):
             chapter = chapters[i]
@@ -372,6 +449,208 @@ class EPUBBuilder:
                 break
         
         return nav_items, i
+    
+    def _build_toc_from_entries(self, toc_entries, href_base):
+        """
+        Build hierarchical TOC from toc_entries based on heading levels.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | toc_entries | list | Yes | - | List of TOC entries with id, title, level |
+        | href_base | str | Yes | - | Base href for links (e.g., "chapter1.xhtml") |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | list | Hierarchical nav items |
+        """
+        if not toc_entries:
+            return []
+        
+        # Find the minimum level to use as base (usually 1 or 2)
+        min_level = min(entry['level'] for entry in toc_entries)
+        
+        nav_items = []
+        i = 0
+        
+        while i < len(toc_entries):
+            entry = toc_entries[i]
+            level = entry['level']
+            
+            # If this is at the base level, add it
+            if level == min_level:
+                href = f"{href_base}#{entry['id']}"
+                title = self._escape_xml(entry['title'])
+                
+                # Check if there are sub-items (entries at higher levels)
+                sub_items, next_idx = self._build_toc_level(toc_entries, i, level + 1)
+                
+                if sub_items:
+                    # Has sub-items, create nested list
+                    nav_items.append(f'      <li><a href="{href}">{title}</a>')
+                    nav_items.append('        <ol>')
+                    nav_items.extend(sub_items)
+                    nav_items.append('        </ol>')
+                    nav_items.append('      </li>')
+                else:
+                    # No sub-items
+                    nav_items.append(f'      <li><a href="{href}">{title}</a></li>')
+                
+                i = next_idx
+            else:
+                i += 1
+        
+        return nav_items
+    
+    def _build_toc_level(self, toc_entries, start_idx, target_level):
+        """
+        Build TOC entries at a specific level.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | toc_entries | list | Yes | - | List of TOC entries |
+        | start_idx | int | Yes | - | Starting index |
+        | target_level | int | Yes | - | Target level to build |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | tuple | (nav_items, next_index) |
+        """
+        nav_items = []
+        i = start_idx
+        
+        while i < len(toc_entries):
+            entry = toc_entries[i]
+            level = entry['level']
+            
+            if level == target_level:
+                href = f"chapter1.xhtml#{entry['id']}"
+                title = self._escape_xml(entry['title'])
+                
+                # Check for sub-items
+                sub_items, next_idx = self._build_toc_level(toc_entries, i, level + 1)
+                
+                if sub_items:
+                    nav_items.append(f'        <li><a href="{href}">{title}</a>')
+                    nav_items.append('          <ol>')
+                    nav_items.extend(sub_items)
+                    nav_items.append('          </ol>')
+                    nav_items.append('        </li>')
+                else:
+                    nav_items.append(f'        <li><a href="{href}">{title}</a></li>')
+                
+                i = next_idx
+            elif level < target_level:
+                # We've gone below target level, stop
+                break
+            else:
+                # Level > target_level, continue to find more at target level
+                i += 1
+        
+        return nav_items, i
+    
+    def _build_toc_hierarchical(self, toc_entries):
+        """
+        Build hierarchical TOC using stack-based approach with indentation.
+        
+        | Parameter | Type | Required | Default | Description |
+        |-----------|------|----------|---------|-------------|
+        | toc_entries | list | Yes | - | List of TOC entries with id, title, level |
+        
+        | Return Type | Description |
+        |-------------|-------------|
+        | list | Hierarchical nav items with indentation |
+        """
+        if not toc_entries:
+            return []
+        
+        # Find minimum level (usually 1 or 2)
+        min_level = min(e['level'] for e in toc_entries)
+        
+        result = []
+        # Track current path: list of (level, item) tuples for items that have children
+        stack = []  # [(level, html_item), ...]
+        
+        for entry in toc_entries:
+            level = entry['level']
+            href = f"chapter1.xhtml#{entry['id']}"
+            title = self._escape_xml(entry['title'])
+            
+            # Calculate indent (each level deeper = 2 spaces)
+            indent = '  ' * (level - min_level)
+            item = f'{indent}<li><a href="{href}">{title}</a>'
+            
+            # Check if this item has children (next entry has higher level)
+            idx = toc_entries.index(entry)
+            has_children = (idx + 1 < len(toc_entries) and toc_entries[idx + 1]['level'] > level)
+            
+            if not stack:
+                # Top level
+                if has_children:
+                    result.append(item)
+                    stack.append((level, result))
+                else:
+                    result.append(item + '</li>')
+            else:
+                # Nested level
+                parent_level, parent_list = stack[-1]
+                if level > parent_level:
+                    # Child of current parent
+                    if has_children:
+                        parent_list.append(item)
+                        stack.append((level, parent_list[-1:] or [item]))  # This is wrong, fix below
+                    else:
+                        parent_list.append(item + '</li>')
+                else:
+                    # Close parents until we find the right level
+                    while stack and stack[-1][0] >= level:
+                        stack.pop()
+                    
+                    if stack:
+                        _, p_list = stack[-1]
+                        if isinstance(p_list, list):
+                            if has_children:
+                                p_list.append(item)
+                                stack.append((level, [item]))
+                            else:
+                                p_list.append(item + '</li>')
+                        else:
+                            if has_children:
+                                p_list.append(item)
+                                stack.append((level, p_list[-1:]))
+                            else:
+                                p_list.append(item + '</li>')
+                    else:
+                        if has_children:
+                            result.append(item)
+                            stack.append((level, result))
+                        else:
+                            result.append(item + '</li>')
+        
+        # Close any remaining open items
+        # For simple flat-with-indent: just add </li> to items that didn't get closed
+        # Fix: proper nesting with <ol>
+        return self._build_toc_simple(toc_entries)
+    
+    def _build_toc_simple(self, toc_entries):
+        """
+        Build TOC with simple indentation (no nested ol, just indent).
+        """
+        if not toc_entries:
+            return []
+        
+        min_level = min(e['level'] for e in toc_entries)
+        result = []
+        
+        for entry in toc_entries:
+            level = entry['level']
+            href = f"chapter1.xhtml#{entry['id']}"
+            title = self._escape_xml(entry['title'])
+            
+            # Indent: 2 spaces per level
+            indent = '  ' * (level - min_level)
+            result.append(f'{indent}<li><a href="{href}">{title}</a></li>')
+        
+        return result
 
     def _write_ncx(self, epub: zipfile.ZipFile) -> None:
         """

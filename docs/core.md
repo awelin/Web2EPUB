@@ -4,12 +4,13 @@
 
 ## File Overview
 
-Parses HTML and MHTML files, extracts chapters, images, and metadata for EPUB generation.
+Parses HTML and MHTML files, extracts content and images for EPUB generation. Uses **ALL-CONTENT extraction** (like Ctrl+A) to get everything visible on the page.
 
 ## Location
+
 - Path: `src/web2epub/core.py`
-- Lines: 1-771
-- Purpose: Core conversion logic for HTML/MHTML to structured EPUB data
+- Lines: 1-700
+- Purpose: Core conversion logic for HTML/MHTML to EPUB
 
 ## Imports
 
@@ -22,6 +23,7 @@ Parses HTML and MHTML files, extracts chapters, images, and metadata for EPUB ge
 | `re`                  | Regex for MHTML boundary detection      |
 | `uuid`                | Generate unique IDs for chapters/images |
 | `BeautifulSoup`       | Parse and navigate HTML DOM             |
+| `copy`                | Clone soup without modifying original   |
 | `Path`                | File path operations                    |
 | `urljoin`, `urlparse` | Resolve relative URLs                   |
 
@@ -42,20 +44,11 @@ Represents an image extracted from HTML/MHTML content.
 | mime_type    | str           | MIME type of the image           |
 | original_url | Optional[str] | Original source URL if available |
 
-```python
-@dataclass
-class ExtractedImage:
-    id: str
-    data: bytes
-    mime_type: str
-    original_url: Optional[str] = None
-```
-
 ---
 
 ### ExtractedChapter
 
-**Lines:** 45-60
+**Lines:** 45-62
 
 Represents a chapter extracted from HTML content.
 
@@ -66,20 +59,11 @@ Represents a chapter extracted from HTML content.
 | content | str  | HTML content of the chapter |
 | order   | int  | Chapter order in the book   |
 
-```python
-@dataclass
-class ExtractedChapter:
-    id: str
-    title: str
-    content: str
-    order: int
-```
-
 ---
 
 ### BookMetadata
 
-**Lines:** 63-84
+**Lines:** 65-86
 
 EPUB book metadata.
 
@@ -93,259 +77,338 @@ EPUB book metadata.
 | date        | Optional[str] | None       | Publication date       |
 | identifier  | str           | UUID       | Unique book identifier |
 
-```python
-@dataclass
-class BookMetadata:
-    title: str = "Untitled"
-    author: Optional[str] = None
-    language: str = "en"
-    description: Optional[str] = None
-    publisher: Optional[str] = None
-    date: Optional[str] = None
-    identifier: str = field(default_factory=lambda: str(uuid.uuid4()))
-```
-
 ---
 
 ### Converter
 
-**Lines:** 87-771
+**Lines:** 89-700
 
 Main converter class for transforming HTML/MHTML to EPUB-ready content.
 
 #### Constants
 
-| Constant    | Value                                                                                                              | Description                         |
-| ----------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
-| REMOVE_TAGS | `["script", "style", "nav", "footer", "header", "aside", "iframe", "noscript"]`                                    | HTML tags to remove during cleaning |
-| BLOCK_TAGS  | `["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"]`                                            | Tags preserved as block elements    |
-| IMAGE_TYPES | `{"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/svg+xml": ".svg", "image/webp": ".webp"}` | Supported image MIME types          |
+| Constant    | Value                                                                                                              | Description         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------ | ------------------- |
+| REMOVE_TAGS | `["script", "style", "nav", "footer", "header", "aside", "iframe", "noscript"]`                                    | HTML tags to remove |
+| BLOCK_TAGS  | `["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"]`                                            | Block elements      |
+| IMAGE_TYPES | `{"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/svg+xml": ".svg", "image/webp": ".webp"}` | Image MIME types    |
 
 ---
 
-#### __init__
+## Conversion Process
 
-**Lines:** 119-123
-
-Initialize the converter.
+### Step 1: Read File (Line 155)
 
 ```python
-def __init__(self):
-    self._images: Dict[str, ExtractedImage] = {}
-    self._base_url: Optional[str] = None
-    self._image_url_map: Dict[str, str] = {}
+content = input_path.read_text(encoding="utf-8")
 ```
+
+**HOW:** Opens the file and reads all content as UTF-8 string.
+
+**WHY:** Need raw HTML/MHTML string for parsing.
 
 ---
 
-#### convert
-
-**Lines:** 125-179
-
-Main entry point that detects file type and processes accordingly.
-
-| Parameter  | Type          | Required | Default | Description                           |
-| ---------- | ------------- | -------- | ------- | ------------------------------------- |
-| input_path | Path          | Yes      | -       | Path to HTML/MHTML file               |
-| base_url   | Optional[str] | No       | None    | Base URL for resolving relative links |
-
-| Return Type                                                            | Description                    |
-| ---------------------------------------------------------------------- | ------------------------------ |
-| Tuple[BookMetadata, List[ExtractedChapter], Dict[str, ExtractedImage]] | Metadata, chapters, and images |
+### Step 2: Detect Format (Line 158)
 
 ```python
-def convert(
-    self,
-    input_path: Path,
-    base_url: Optional[str] = None,
-) -> Tuple[BookMetadata, List[ExtractedChapter], Dict[str, ExtractedImage]]:
-    logger.info(f"Converting: {input_path}")
-    
-    # Reset state
-    self._images = {}
-    self._image_url_map = {}
-    
-    # Read file content
-    content = input_path.read_text(encoding="utf-8")
-    
-    # Determine file type and parse
-    is_mhtml = self._is_mhtml(content)
-    if is_mhtml:
-        logger.debug("Detected MHTML format")
-        self._base_url = base_url or self._extract_mhtml_base(content)
-        soup = self._parse_mhtml(content)
-    else:
-        logger.debug("Detected HTML format")
-        self._base_url = base_url or str(input_path.parent)
-        soup = self._parse_html(content)
-    
-    # Extract images FIRST and build URL mapping
-    images = self._extract_images(soup, content if is_mhtml else None)
-    self._images = images
-    
-    # Update HTML to use local image references
-    self._remap_image_urls(soup)
-    
-    # Extract components
-    metadata = self._extract_metadata(soup, input_path.stem)
-    chapters = self._extract_chapters(soup)
-    
-    logger.info(f"Extracted {len(chapters)} chapters and {len(images)} images")
-    
-    return metadata, chapters, images
+is_mhtml = self._is_mhtml(content)
 ```
 
----
+**HOW:** Checks if content contains `"MIME-Version:"` or `"Content-Type: multipart/related"`.
 
-#### _remap_image_urls
-
-**Lines:** 181-225
-
-Replace remote image URLs with local embedded images.
-
-| Parameter | Type          | Required | Default | Description           |
-| --------- | ------------- | -------- | ------- | --------------------- |
-| soup      | BeautifulSoup | Yes      | -       | Parsed HTML to update |
+**WHY:** MHTML files have embedded images that need special extraction.
 
 ---
 
-#### _is_mhtml
-
-**Lines:** 227-241
-
-Check if content is MHTML format.
-
-| Parameter | Type | Required | Default | Description      |
-| --------- | ---- | -------- | ------- | ---------------- |
-| content   | str  | Yes      | -       | Content to check |
-
-| Return Type | Description          |
-| ----------- | -------------------- |
-| bool        | True if MHTML format |
+### Step 3: Parse HTML (Lines 162-166)
 
 ```python
-def _is_mhtml(self, content: str) -> bool:
-    return "MIME-Version:" in content or "Content-Type: multipart/related" in content
+if is_mhtml:
+    soup = self._parse_mhtml(content)  # Complex MHTML parsing
+else:
+    soup = self._parse_html(content)    # Simple HTML parsing
 ```
+
+**HOW:** 
+- `_parse_html`: Uses `BeautifulSoup(content, "lxml")` 
+- `_parse_mhtml`: Uses Python `email` parser to extract HTML part, handles quoted-printable encoding
+
+**WHY:** Different formats need different parsing strategies.
 
 ---
 
-#### _parse_html
-
-**Lines:** 243-257
-
-Parse HTML content with BeautifulSoup.
-
-| Parameter | Type | Required | Default | Description           |
-| --------- | ---- | -------- | ------- | --------------------- |
-| content   | str  | Yes      | -       | HTML content to parse |
-
-| Return Type   | Description          |
-| ------------- | -------------------- |
-| BeautifulSoup | Parsed HTML document |
+### Step 4: Extract Images (Line 169)
 
 ```python
-def _parse_html(self, content: str) -> BeautifulSoup:
-    return BeautifulSoup(content, "lxml")
+images = self._extract_images(soup, content if is_mhtml else None)
 ```
 
----
+**HOW:** 
+- For HTML: Finds all `<img>` tags, downloads images, embeds as base64
+- For MHTML: Extracts embedded images by Content-ID (CID)
 
-#### _parse_mhtml
-
-**Lines:** 259-356
-
-Parse MHTML content and extract HTML part. Handles quoted-printable encoding and other content transfer encodings.
-
-| Parameter | Type | Required | Default | Description            |
-| --------- | ---- | -------- | ------- | ---------------------- |
-| content   | str  | Yes      | -       | MHTML content to parse |
-
-| Return Type   | Description            |
-| ------------- | ---------------------- |
-| BeautifulSoup | Parsed HTML from MHTML |
-
-**Algorithm:**
-1. Try email parser first for proper multipart handling
-2. Fall back to simple regex-based parser
-3. Handle quoted-printable and base64 encoding
-4. Return parsed HTML
+**WHY:** Images must be embedded in EPUB, not linked externally.
 
 ---
 
-#### _extract_mhtml_base
+### Step 5: Remap URLs (Line 173)
 
-**Lines:** 358-385
+```python
+self._remap_image_urls(soup)
+```
 
-Extract base URL from MHTML headers.
+**HOW:** Replaces `src="https://..."` with `src="images/img123.jpg"` pointing to embedded images.
 
-| Parameter | Type | Required | Default | Description   |
-| --------- | ---- | -------- | ------- | ------------- |
-| content   | str  | Yes      | -       | MHTML content |
-
-| Return Type   | Description       |
-| ------------- | ----------------- |
-| Optional[str] | Base URL if found |
+**WHY:** External URLs won't work in offline EPUB.
 
 ---
 
-#### _extract_metadata
+### Step 6: Extract Metadata (Line 176)
 
-**Lines:** 387-428
+```python
+metadata = self._extract_metadata(soup, input_path.stem)
+```
 
-Extract metadata from HTML document.
+**HOW:** Searches for:
+- `<title>` → metadata.title
+- `<meta name="author">` → metadata.author  
+- `<meta name="description">` → metadata.description
 
-| Parameter     | Type          | Required | Default | Description                |
-| ------------- | ------------- | -------- | ------- | -------------------------- |
-| soup          | BeautifulSoup | Yes      | -       | Parsed HTML                |
-| default_title | str           | Yes      | -       | Default title if not found |
-
-| Return Type  | Description        |
-| ------------ | ------------------ |
-| BookMetadata | Extracted metadata |
-
-**Metadata sources:**
-- `<title>` tag
-- `<meta name="author">`
-- `<meta name="description">`
-- `<meta property="og:description">`
-- `<meta name="publisher">`
-- `<meta property="og:site_name">`
-- `<meta name="date">`
+**WHY:** EPUB requires metadata for e-reader display.
 
 ---
 
-#### _extract_chapters
+### Step 7: Extract ALL Content (Line 177) - THE KEY METHOD
 
-**Lines:** 430-527
+```python
+chapters = self._extract_all_content(soup)
+```
 
-Extract chapters from HTML document. Attempts to find chapter-like structures (article, section, h1-h6).
+**HOW:** This is the main extraction method - see detailed breakdown below.
 
-| Parameter | Type          | Required | Default | Description |
-| --------- | ------------- | -------- | ------- | ----------- |
-| soup      | BeautifulSoup | Yes      | -       | Parsed HTML |
+---
 
-| Return Type            | Description                |
-| ---------------------- | -------------------------- |
-| List[ExtractedChapter] | List of extracted chapters |
+## _extract_all_content - Detailed Breakdown
 
-**Algorithm:**
-1. Remove unwanted elements (script, style, nav, etc.)
-2. Find main content area (article, main, div.content, body)
-3. Find all headings (h1, h2, h3)
-4. For each heading, extract:
-   - Sibling content (elements after heading)
-   - Child content (nested elements within heading's parent)
-5. Create ExtractedChapter with unique ID
+**Lines:** 433-512
+
+This method extracts EVERYTHING visible on the page, like selecting all text with Ctrl+A.
+
+---
+
+### Step 1: Clone Soup (Lines 456-458)
+
+```python
+from copy import copy
+soup_clone = copy(soup)
+```
+
+**HOW:** Uses Python's `copy.deepcopy()` on BeautifulSoup object.
+
+**WHY:** We're about to modify (decompose) elements. Must not affect the original soup used for image extraction.
+
+---
+
+### Step 2: Remove Non-Content Tags (Lines 461-468)
+
+```python
+remove_tags = [
+    'script',    # JavaScript code - never visible
+    'style',     # CSS styling - never visible
+    'nav',       # Navigation menus
+    'header',    # Site headers
+    'footer',    # Site footers  
+    'aside',     # Sidebar content
+    'iframe',    # Embedded frames
+    'noscript',  # Fallback for no-JS
+    'form',      # Form elements
+    'input',     # Input fields
+    'button',    # Buttons
+    'textarea',  # Text areas
+    'select',    # Dropdowns
+    'option',    # Dropdown options
+    'canvas',    # Canvas graphics
+    'svg',       # Vector graphics
+    'path',      # SVG paths
+    'meta',      # Metadata
+    'link',      # CSS/icon links
+    'br',        # Line breaks (VISIBLE - kept in output)
+    'hr'         # Horizontal rules (VISIBLE - kept in output)
+]
+for tag in remove_tags:
+    for element in soup_clone.find_all(tag):
+        element.decompose()
+```
+
+**HOW:** 
+- `find_all(tag)` returns a list of ALL elements with that tag name
+- `decompose()` removes element from DOM tree entirely
+
+**WHY:** These 18 tag types NEVER produce visible text content in a browser. They are:
+- Code/styling (script, style)
+- Navigation (nav, header, footer)
+- Forms (form, input, button)
+- Graphics (canvas, svg)
+- Metadata (meta, link)
+
+**NOTE:** `<br>` and `<hr>` are KEPT because they ARE visible formatting elements:
+- `<br>` = line break (visible spacing)
+- `<hr>` = horizontal rule (visible line)
+
+---
+
+### Step 3: Get Title (Lines 471-472)
+
+```python
+title_tag = soup_clone.find("title")
+chapter_title = title_tag.get_text(strip=True) if title_tag else "All Content"
+```
+
+**HOW:**
+- `find("title")` gets the first `<title>` element
+- `get_text(strip=True)` extracts text, removing leading/trailing whitespace
+
+**WHY:** 
+- Every valid HTML page has a `<title>` in `<head>`
+- This becomes the chapter/book title in EPUB
+
+---
+
+### Step 4: Find Body (Line 475)
+
+```python
+body = soup_clone.find("body")
+```
+
+**HOW:** BeautifulSoup's `find("body")` locates the `<body>` element.
+
+**WHY:** 
+- In HTML, ALL visible content is inside `<body>`
+- Everything in `<head>` is metadata, not visible content
+
+---
+
+### Step 5: Remove Hidden Elements (Lines 479-487)
+
+**5a. CSS Hidden Elements:**
+```python
+for elem in body.find_all(style=lambda x: x and (
+    'display:none' in x or 
+    'display: none' in x or
+    'visibility:hidden' in x or 
+    'visibility: hidden' in x
+)):
+    elem.decompose()
+```
+
+**HOW:** 
+- `find_all(style=lambda...)` finds elements with specific style attribute
+- Lambda checks if style contains hidden CSS properties
+
+**WHY:** Elements with `display:none` or `visibility:hidden` are in DOM but not visible to user.
+
+---
+
+**5b. ARIA Hidden Elements:**
+```python
+for elem in body.find_all(attrs={'aria-hidden': 'true'}):
+    elem.decompose()
+```
+
+**HOW:** `attrs={'aria-hidden': 'true'}` finds elements with this ARIA attribute.
+
+**WHY:** Screen reader-only content has `aria-hidden="true"` - not visible to sighted users.
+
+---
+
+### Step 6: Find Main Content Area (Lines 490-497)
+
+```python
+main_content = (
+    body.find("main") or                    # Priority 1: <main> HTML5
+    body.find("article") or                 # Priority 2: <article> 
+    body.find("div", class_=re.compile(      # Priority 3: div with class
+        r"content|main|article|post|entry", 
+        re.I                                # Case-insensitive
+    ))
+)
+
+if main_content:
+    content_to_use = main_content
+else:
+    content_to_use = body
+```
+
+**HOW:**
+- Tries each selector in order until one succeeds
+- `find()` returns first match or None
+- `or` chains work because None is falsy
+- Regex matches common content class names
+
+**WHY:** Modern websites wrap main content in semantic tags:
+- `<main>` - Primary content (HTML5)
+- `<article>` - Self-contained content (blog posts)
+- `<div class="content">` - Common pattern
+
+Falls back to entire body if none found.
+
+---
+
+### Step 7: Convert to String (Line 500)
+
+```python
+final_content = str(content_to_use)
+```
+
+**HOW:** `str()` serializes BeautifulSoup element back to HTML string.
+
+**WHY:** EPUB builder needs raw HTML string, not BeautifulSoup object.
+
+---
+
+### Step 8: Create Chapter (Lines 503-512)
+
+```python
+chapters.append(ExtractedChapter(
+    id=str(uuid.uuid4()),      # Generate unique ID
+    title=chapter_title,        # From <title> tag
+    content=final_content,      # HTML string from body/main
+    order=0,                   # First/only chapter
+    level=1,                   # Top-level heading
+))
+
+return chapters
+```
+
+**HOW:** Creates ExtractedChapter dataclass with all extracted data.
+
+**WHY:** EPUB builder expects structured chapter data.
+
+---
+
+## Summary Table
+
+| Step | Line | Action              | HOW                            | WHY                   |
+| ---- | ---- | ------------------- | ------------------------------ | --------------------- |
+| 1    | 458  | Clone soup          | `copy(soup)`                   | Don't modify original |
+| 2    | 468  | Remove 18 tag types | `find_all()` + `decompose()`   | Never visible (except br/hr)   |
+| 3    | 472  | Get title           | `find("title")` + `get_text()` | Chapter name          |
+| 4    | 475  | Find body           | `find("body")`                 | Contains all visible  |
+| 5    | 487  | Remove hidden       | CSS + ARIA checks              | Invisible to user     |
+| 6    | 497  | Find main           | Semantic tags priority         | Get relevant content  |
+| 7    | 500  | Convert to string   | `str(element)`                 | Serialize for EPUB    |
+| 8    | 512  | Create chapter      | ExtractedChapter()             | Wrap in structure     |
 
 ---
 
 ## Edge Cases
 
-| Case                     | Handling                                         |
-| ------------------------ | ------------------------------------------------ |
-| No headings found        | Creates single chapter with entire body content  |
-| Empty chapter content    | Falls back to child element content              |
-| MHTML parsing failure    | Falls back to simple HTML parsing                |
-| Image extraction failure | Logs warning, continues with available images    |
-| Encoding issues          | Tries UTF-8 first, then latin-1 with replacement |
+| Case               | Handling                                    |
+| ------------------ | ------------------------------------------- |
+| No `<main>` found  | Falls back to `<body>`                      |
+| No `<body>` found  | Falls back to entire soup                   |
+| No `<title>` found | Uses "All Content"                          |
+| Hidden elements    | Automatically removed                       |
+| ChatGPT pages      | Extracts full conversation                  |
+| JavaScript content | Only static HTML extracted (JS doesn't run) |

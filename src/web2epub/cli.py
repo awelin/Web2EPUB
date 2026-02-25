@@ -6,9 +6,10 @@ Provides CLI functionality using Click with rich output formatting.
 
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import click
+import requests
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
@@ -35,8 +36,8 @@ def cli():
 
 @cli.command()
 @click.argument(
-    "input_file",
-    type=click.Path(exists=True, path_type=Path),
+    "input_source",
+    type=str,
 )
 @click.argument(
     "output_file",
@@ -47,7 +48,7 @@ def cli():
     "--base-url",
     "-b",
     type=str,
-    help="Base URL for resolving relative links",
+    help="Base URL for resolving relative links (auto-detected for URLs)",
 )
 @click.option(
     "--author",
@@ -81,7 +82,7 @@ def cli():
     help="Suppress all output except errors",
 )
 def convert(
-    input_file: Path,
+    input_source: str,
     output_file: Optional[Path],
     base_url: Optional[str],
     author: Optional[str],
@@ -91,20 +92,83 @@ def convert(
     quiet: bool,
 ):
     """
-    Convert HTML or MHTML file to EPUB.
+    Convert HTML, MHTML file or URL to EPUB.
     
-    INPUT_FILE: Path to the HTML or MHTML file to convert.
+    INPUT_SOURCE: Path to the HTML/MHTML file OR a URL to fetch.
     
     OUTPUT_FILE: Path for the output EPUB file (default: input_file.epub).
     
-    Example:
+    Examples:
     
         web2epub convert article.html book.epub
     
         web2epub convert page.mhtml -b https://example.com -a "John Doe"
+    
+        web2epub convert https://example.com/article book.epub
+    
+        web2epub convert https://nav.al/ai -a "Naval"
     """
     # Setup logging
     logger = setup_logger(verbose=verbose, quiet=quiet)
+    
+    # Detect if input is a URL or a file path
+    is_url = input_source.startswith("http://") or input_source.startswith("https://")
+    
+    # Handle URL input
+    if is_url:
+        url = input_source
+        logger.info(f"Fetching: {url}")
+        
+        try:
+            response = requests.get(url, timeout=30, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            }, verify=False)
+            response.raise_for_status()
+            html_content = response.text
+        except requests.RequestException as e:
+            console.print(f"[red]Error fetching URL:[/red] {e}")
+            sys.exit(1)
+        
+        # Use URL as base_url if not provided
+        if not base_url:
+            base_url = url
+        
+        # Create a temporary file for the converter
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False) as tmp:
+            tmp.write(html_content)
+            tmp_path = Path(tmp.name)
+        
+        # Determine output file name from URL if not provided
+        if not output_file:
+            from urllib.parse import urlparse
+            path = urlparse(url).path
+            filename = Path(path).stem if path else "output"
+            if not filename or filename == "/":
+                filename = "output"
+            output_file = Path(f"{filename}.epub")
+        
+        # Convert using the temp file
+        converter = Converter()
+        metadata, chapters, images = converter.convert(tmp_path, base_url)
+        
+        # Clean up temp file
+        tmp_path.unlink()
+    else:
+        # Handle file input
+        input_file = Path(input_source)
+        
+        if not input_file.exists():
+            console.print(f"[red]Error:[/red] File not found: {input_file}")
+            sys.exit(1)
+        
+        # Run conversion
+        converter = Converter()
+        metadata, chapters, images = converter.convert(input_file, base_url)
+        
+        # Determine output path
+        if not output_file:
+            output_file = input_file.with_suffix(".epub")
     
     try:
         with Progress(
@@ -116,10 +180,6 @@ def convert(
             # Conversion task
             task = progress.add_task("Converting...", total=None)
             
-            # Run conversion
-            converter = Converter()
-            metadata, chapters, images = converter.convert(input_file, base_url)
-            
             # Apply CLI overrides
             if title:
                 metadata.title = title
@@ -129,10 +189,6 @@ def convert(
                 metadata.language = lang
             
             progress.update(task, description="Building EPUB...")
-            
-            # Determine output path
-            if not output_file:
-                output_file = input_file.with_suffix(".epub")
             
             # Build EPUB
             epub = EPUBBuilder(metadata, chapters, images)

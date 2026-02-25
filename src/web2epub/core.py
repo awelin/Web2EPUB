@@ -54,12 +54,18 @@ class ExtractedChapter:
     | content | str | HTML content of the chapter |
     | order | int | Chapter order in the book |
     | level | int | Heading level (1 for h1, 2 for h2, etc.) |
+    | toc_entries | List[dict] | TOC entries (headings) within this chapter |
     """
     id: str
     title: str
     content: str
     order: int
     level: int = 1
+    toc_entries: list = None
+    
+    def __post_init__(self):
+        if self.toc_entries is None:
+            self.toc_entries = []
 
 
 @dataclass
@@ -174,7 +180,7 @@ class Converter:
         
         # Extract components
         metadata = self._extract_metadata(soup, input_path.stem)
-        chapters = self._extract_chapters(soup)
+        chapters = self._extract_all_content(soup)
         
         logger.info(f"Extracted {len(chapters)} chapters and {len(images)} images")
         
@@ -429,12 +435,20 @@ class Converter:
         
         return metadata
 
-    def _extract_chapters(self, soup: BeautifulSoup) -> List[ExtractedChapter]:
+
+    def _extract_all_content(self, soup: BeautifulSoup) -> List[ExtractedChapter]:
         """
-        Extract chapters from HTML document.
+        Extract ALL visible content from the page (like Ctrl+A/Ctrl+C).
         
-        Creates a hierarchical table of contents based on heading levels (h1 > h2 > h3).
-        Each chapter contains content between its heading and the next heading at the same or higher level.
+        This extracts every piece of visible content on the page including:
+        - All paragraphs, headings, lists, tables, blockquotes
+        - All divs/spans with text content
+        - All article/section content
+        
+        Creates a single chapter with ALL content, plus generates TOC entries
+        from headings for navigation.
+        
+        Preserves the original HTML formatting structure.
         
         | Parameter | Type | Required | Default | Description |
         |-----------|------|----------|---------|-------------|
@@ -442,158 +456,132 @@ class Converter:
         
         | Return Type | Description |
         |-------------|-------------|
-        | List[ExtractedChapter] | List of extracted chapters |
+        | List[ExtractedChapter] | Single chapter with all content + TOC entries |
         
-        **Code location:** Lines 430-550
+        **Code location:** Lines 431-540
         """
         chapters: List[ExtractedChapter] = []
         
-        # Remove unwanted elements
-        for tag in self.REMOVE_TAGS:
-            for element in soup.find_all(tag):
+        # Clone the soup to avoid modifying the original
+        from copy import copy
+        soup_clone = copy(soup)
+        
+        # Step 1: Remove non-content tags that never produce visible text
+        remove_tags = [
+            'script', 'style', 'nav', 'header', 'footer', 'aside',
+            'iframe', 'noscript', 'form', 'input', 'button', 'textarea',
+            'select', 'option', 'canvas', 'svg', 'path', 'meta', 'link'
+        ]
+        for tag in remove_tags:
+            for element in soup_clone.find_all(tag):
                 element.decompose()
         
-        # Remove script and style tags that might contain duplicate content
-        for tag in soup(['script', 'style', 'nav', 'header', 'footer', 'aside']):
-            tag.decompose()
+        # Step 2: Get book title from <title> tag
+        title_tag = soup_clone.find("title")
+        book_title = title_tag.get_text(strip=True) if title_tag else "All Content"
         
-        # Try to find main content area
-        content = (
-            soup.find("article") or
-            soup.find("main") or
-            soup.find("div", class_=re.compile(r"content|article|post|body", re.I)) or
-            soup.find("body")
-        )
+        # Step 3: Find body element (contains ALL visible content)
+        body = soup_clone.find("body")
         
-        if not content:
-            content = soup
-        
-        # Find all headings with their hierarchy level
-        heading_levels = {'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'h5': 5, 'h6': 6}
-        
-        # Get the page title to identify and skip it
-        page_title = None
-        title_tag = soup.find("title")
-        if title_tag:
-            page_title = title_tag.get_text(strip=True)
-        
-        # Collect all headings in order, skip page title heading
-        all_headings = []
-        for tag in content.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
-            level = heading_levels.get(tag.name, 6)
-            text = tag.get_text(strip=True)
-            # Skip if this is the page title (likely just the site name)
-            if text and page_title and text.startswith(page_title[:20]):
-                continue
-            if text:  # Only include non-empty headings
-                all_headings.append({'element': tag, 'level': level, 'text': text})
-        
-        if not all_headings:
-            # No headings - use entire content as single chapter
-            title_tag = soup.find("title")
-            chapter_title = title_tag.get_text(strip=True) if title_tag else "Content"
-            body = soup.find("body") or soup
-            chapters.append(ExtractedChapter(
-                id=str(uuid.uuid4()),
-                title=chapter_title,
-                content=str(body),
-                order=0,
-                level=1,
-            ))
-            return chapters
-        
-        # Find the minimum heading level (typically h2 in main content)
-        min_level = min(h['level'] for h in all_headings)
-        
-        # Process only top-level headings (the ones at minimum level)
-        # Skip sub-headings to avoid duplication
-        for i, heading_info in enumerate(all_headings):
-            level = heading_info['level']
-            # Only process top-level headings (those at minimum level)
-            if level > min_level:
-                continue
+        if body:
+            # Step 4: Remove hidden elements (CSS display:none or aria-hidden)
+            for elem in body.find_all(style=lambda x: x and (
+                'display:none' in x or 'display: none' in x or
+                'visibility:hidden' in x or 'visibility: hidden' in x
+            )):
+                elem.decompose()
             
-            heading = heading_info['element']
-            title = heading_info['text']
+            for elem in body.find_all(attrs={'aria-hidden': 'true'}):
+                elem.decompose()
             
-            # Find the next heading at the same level
-            next_heading = None
-            for j in range(i + 1, len(all_headings)):
-                if all_headings[j]['level'] == level:
-                    next_heading = all_headings[j]['element']
-                    break
+            # Step 5: Find main content area (prioritize semantic tags)
+            main_content = (
+                body.find("main") or
+                body.find("article") or
+                body.find("div", class_=re.compile(r"content|main|article|post|entry", re.I))
+            )
             
-            # Extract content between this heading and the next at same level
-            content_parts = []
-            current = heading.next_sibling
+            content_to_use = main_content if main_content else body
+        else:
+            # Fallback to entire soup
+            content_to_use = soup_clone
+        
+        # Step 6: Get ALL content as single chapter
+        final_content = str(content_to_use)
+        
+        # Step 7: Extract headings for TOC
+        # Find all headings in original (not cloned) content_to_use
+        heading_tags = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']
+        
+        # Clone again for content with IDs added
+        content_for_toc = copy(content_to_use)
+        
+        toc_entries = []
+        for idx, heading in enumerate(content_for_toc.find_all(heading_tags)):
+            # Generate unique ID for this heading
+            heading_id = f"toc-{idx}"
+            heading['id'] = heading_id
             
-            while current:
-                # Stop if we hit another heading at the same level (next chapter)
-                # Continue past sub-headings to include subsections in chapter content
-                if hasattr(current, 'name') and current.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
-                    current_level = heading_levels.get(current.name, 6)
-                    if current_level == level:
-                        break
-                
-                # Include meaningful content
-                if hasattr(current, 'get_text'):
-                    text = current.get_text(strip=True)
-                    if text and len(text) > 20:
-                        content_parts.append(str(current))
-                
-                current = getattr(current, 'next_sibling', None)
-            
-            # Only create chapter if there's substantial content
-            if content_parts:
-                # Convert span tags to p tags for cleaner paragraph structure
-                chapter_html = '\n'.join(content_parts)
-                chapter_html = chapter_html.replace('<span', '<p').replace('</span>', '</p>')
-                
-                if title not in chapter_html[:100] or len(chapter_html) > 200:
-                    chapters.append(ExtractedChapter(
-                        id=str(uuid.uuid4()),
-                        title=title,
-                        content=chapter_html,
-                        order=len(chapters),
-                        level=level,
-                    ))
+            toc_entries.append({
+                'id': heading_id,
+                'title': heading.get_text(strip=True) or f"Section {idx+1}",
+                'level': int(heading.name[1]),
+            })
+        
+        # Get content with IDs added
+        final_content = str(content_for_toc)
+        
+        # Create single chapter with ALL content and TOC entries
+        chapters.append(ExtractedChapter(
+            id=str(uuid.uuid4()),
+            title=book_title,
+            content=final_content,
+            order=0,
+            level=1,
+            toc_entries=toc_entries,
+        ))
         
         return chapters
-
-    def _clean_content(self, elements: List[Tag]) -> str:
+    
+    def _extract_chapter_content(self, content_root, heading_element, heading_level):
         """
-        Clean and normalize HTML content.
+        Extract content for a single chapter starting from a heading.
         
         | Parameter | Type | Required | Default | Description |
         |-----------|------|----------|---------|-------------|
-        | elements | List[Tag] | Yes | - | HTML elements to clean |
+        | content_root | Tag | Yes | - | Root element to search in |
+        | heading_element | Tag | Yes | - | Heading element to start from |
+        | heading_level | int | Yes | - | Level of heading (1-6) |
         
         | Return Type | Description |
         |-------------|-------------|
-        | str | Cleaned HTML content |
-        
-        **Code location:** Lines 530-555
+        | str | HTML content from this heading to the next |
         """
-        result = []
+        # Get parent container of heading
+        parent = heading_element.parent
+        if not parent:
+            return str(heading_element)
         
-        for element in elements:
-            # Get text content for filtering
-            text = element.get_text(strip=True)
-            
-            # Skip empty or very short elements
-            if not text or len(text) < 10:
+        # Find all elements after this heading within the same parent
+        content_parts = [str(heading_element)]
+        found_heading = False
+        
+        for child in parent.children:
+            if child is heading_element:
+                found_heading = True
                 continue
-            
-            # Get the HTML
-            html = str(element)
-            
-            # Clean up excessive whitespace but preserve some structure
-            html = re.sub(r'\s+', ' ', html)
-            html = re.sub(r'>\s+<', '><', html)
-            
-            result.append(html)
+            if found_heading:
+                # Check if this is a heading at same or lower level
+                if child.name and len(child.name) == 2 and child.name[0] == 'h':
+                    try:
+                        child_level = int(child.name[1])
+                        if child_level <= heading_level:
+                            break
+                    except ValueError:
+                        pass
+                content_parts.append(str(child))
         
-        return "\n\n".join(result)
+        return ''.join(content_parts)
 
     def _extract_images(
         self,

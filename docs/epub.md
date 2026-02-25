@@ -4,12 +4,12 @@
 
 ## File Overview
 
-Generates valid EPUB 3.0 files from extracted content, including metadata, chapters, and images.
+Generates valid EPUB 3.0 files from extracted content, including metadata, chapters, images, and randomly generated covers.
 
 ## Location
 - Path: `src/web2epub/epub.py`
-- Lines: 1-460
-- Purpose: Creates EPUB archive structure
+- Lines: 1-500
+- Purpose: Creates EPUB archive structure with optional cover generation
 
 ## Imports
 
@@ -20,6 +20,7 @@ Generates valid EPUB 3.0 files from extracted content, including metadata, chapt
 | `zipfile` | Create EPUB (ZIP) archive |
 | `datetime` | Default publication date |
 | `Path` | File path operations |
+| `CoverDesigner` | Generate random cover designs |
 
 ---
 
@@ -27,9 +28,9 @@ Generates valid EPUB 3.0 files from extracted content, including metadata, chapt
 
 ### EPUBBuilder
 
-**Lines:** 22-460
+**Lines:** 22-500
 
-Builds EPUB files from extracted content.
+Builds EPUB files from extracted content with optional random cover generation.
 
 #### Constants
 
@@ -44,6 +45,8 @@ Builds EPUB files from extracted content.
 | Method | Description |
 |--------|-------------|
 | `write()` | Generate and save EPUB file |
+| `_generate_cover()` | Generate a random cover image |
+| `_write_cover()` | Write cover image to EPUB |
 | `_write_mimetype()` | Create mimetype file |
 | `_write_container()` | Create container.xml |
 | `_write_package()` | Create content.opf |
@@ -56,7 +59,7 @@ Builds EPUB files from extracted content.
 
 #### __init__
 
-**Lines:** 65-88
+**Lines:** 65-93
 
 Initialize EPUB builder.
 
@@ -65,6 +68,7 @@ Initialize EPUB builder.
 | metadata | BookMetadata | Yes | - | Book metadata |
 | chapters | List[ExtractedChapter] | Yes | - | List of chapters |
 | images | Dict[str, ExtractedImage] | Yes | - | Dictionary of images |
+| generate_cover | bool | No | True | Whether to generate a random cover |
 
 ```python
 def __init__(
@@ -72,12 +76,15 @@ def __init__(
     metadata: BookMetadata,
     chapters: List[ExtractedChapter],
     images: Dict[str, ExtractedImage],
+    generate_cover: bool = True,
 ):
     self.metadata = metadata
     self.chapters = chapters
     self.images = images
+    self.generate_cover = generate_cover
+    self._cover_image = None
     self._book_id = str(uuid.uuid4())
-    
+```
     # Sort chapters by order
     self.chapters.sort(key=lambda c: c.order)
 ```
