@@ -25,6 +25,38 @@ Provides CLI functionality using Click with rich output formatting. **Now suppor
 
 ---
 
+## Installation
+
+### Install the package
+
+```bash
+cd /path/to/Web2EPUB
+uv pip install -e .
+```
+
+### Make it available everywhere
+
+Create a symlink to make `web2epub` accessible from any directory:
+
+```bash
+ln -sf /path/to/Web2EPUB/.venv/bin/web2epub ~/.local/bin/web2epub
+```
+
+Add to PATH if not already in `.bashrc`:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+### Verify installation
+
+```bash
+web2epub --help
+```
+
+---
+
 ## CLI Commands
 
 ### cli (Group)
